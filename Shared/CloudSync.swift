@@ -2,12 +2,15 @@ import Foundation
 import CryptoKit
 
 /// 云同步中转：证书没有 App Group 权限（如全能签普通证书）时的兜底通道。
-/// 主 App 把全量键值（车况缓存 + 登录态 + 设置）压缩加密后发布到 ntfy 私有主题，
-/// 小组件扩展用「同步码」（即主题名）拉回并导入本地存储，之后控车/刷新照常工作。
+/// 主 App 把全量键值（车况缓存 + 登录态 + 设置）压缩加密后发布到 EMQX 公共 broker
+/// 的私有主题（retained 消息），小组件扩展用「同步码」（即主题名）拉回并导入本地存储，
+/// 之后控车/刷新照常工作。EMQX（杭州公司，broker.emqx.io）国内可直连，无需注册账号。
 /// 载荷：JSON → zlib 压缩 → AES-GCM 加密（密钥由同步码派生）→ base64。
+/// 主题：arcfox3/<同步码>。
 enum CloudSync {
-    private static let base = "https://ntfy.sh"
     private static let marker = "arcfox-widget-sync"
+
+    static func relayTopic(_ code: String) -> String { "arcfox3/" + code }
 
     static var enabled: Bool {
         get { Store.getInt(Store.kCloudOn, 0) == 1 }
@@ -59,19 +62,6 @@ enum CloudSync {
         } catch { return nil }
     }
 
-    private static func http(_ req: URLRequest) -> (Data?, Int) {
-        let sem = DispatchSemaphore(value: 0)
-        var out: Data?
-        var code = 0
-        URLSession.shared.dataTask(with: req) { d, r, _ in
-            out = d
-            code = (r as? HTTPURLResponse)?.statusCode ?? 0
-            sem.signal()
-        }.resume()
-        sem.wait()
-        return (out, code)
-    }
-
     /// 主 App 上传（后台线程调用）。返回 nil = 成功，否则错误信息。
     @discardableResult
     static func upload() -> String? {
@@ -79,36 +69,24 @@ enum CloudSync {
         let code = topic
         guard !code.isEmpty else { return "没有同步码" }
         guard let payload = seal(Store.exportDict(), code: code) else { return "载荷编码失败" }
-        guard payload.count < 3600 else { return "载荷过大(\(payload.count)B)" }
-        var req = URLRequest(url: URL(string: "\(base)/\(code)")!)
-        req.httpMethod = "POST"
-        req.setValue(marker, forHTTPHeaderField: "Title")
-        req.httpBody = Data(payload.utf8)
-        req.timeoutInterval = 30
-        let (_, st) = http(req)
-        if (200..<300).contains(st) {
+        guard payload.count < 200_000 else { return "载荷过大(\(payload.count)B)" }
+        let mqtt = MiniMQTT(topic: relayTopic(code))
+        let err = mqtt.publish(payload: Data(payload.utf8))
+        if err == nil {
             Store.setLong(Store.kCloudTs, Int64(Date().timeIntervalSince1970 * 1000))
             return nil
         }
-        return "上传失败 HTTP \(st)"
+        return "上传失败：" + (err ?? "未知")
     }
 
     /// 小组件下载并导入本地。返回 nil = 成功，否则错误信息。
     @discardableResult
     static func download(code: String) -> String? {
         guard !code.isEmpty else { return "未配置同步码" }
-        var req = URLRequest(url: URL(string: "\(base)/\(code)/json?poll=1&since=all")!)
-        req.timeoutInterval = 30
-        let (data, st) = http(req)
-        guard (200..<300).contains(st), let data = data else { return "下载失败 HTTP \(st)" }
-        // ntfy json 流：一行一个 JSON，取最后一条消息
-        var last: String?
-        for line in String(decoding: data, as: UTF8.self).split(separator: "\n") {
-            guard let o = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any],
-                  o["event"] as? String == "message" else { continue }
-            last = o["message"] as? String
-        }
-        guard let msg = last else { return "云端还没有数据，请先打开App刷新一次" }
+        let mqtt = MiniMQTT(topic: relayTopic(code))
+        let (data, err) = mqtt.subscribeOnce()
+        guard let data = data else { return err ?? "未取到" }
+        guard let msg = String(data: data, encoding: .utf8) else { return "载荷无效" }
         guard let dict = open(msg, code: code) else { return "解密失败（同步码不一致？）" }
         Store.importDict(dict)
         return nil
