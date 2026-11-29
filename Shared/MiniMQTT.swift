@@ -116,12 +116,17 @@ final class MiniMQTT: NSObject, URLSessionWebSocketDelegate {
     // MARK: - 收包
 
     private func receiveLoop() {
-        task?.receive { [weak self] msg in
+        task?.receive { [weak self] result in
             guard let self = self else { return }
-            switch msg {
-            case .data(let d):        self.handlePacket(d)
-            case .string(let s):      self.handlePacket(Data(s.utf8))
-            @unknown default:         break
+            switch result {
+            case .success(let msg):
+                switch msg {
+                case .data(let d):   self.handlePacket(d)
+                case .string(let s): self.handlePacket(Data(s.utf8))
+                @unknown default:    break
+                }
+            case .failure(let e):
+                self.fail("接收失败: \(e.localizedDescription)")
             }
         }
     }
